@@ -1,0 +1,38 @@
+import assert from 'node:assert/strict';
+import {DatabaseSync} from 'node:sqlite';
+import {readFileSync} from 'node:fs';
+import worker,{slots} from '../src/worker.mjs';
+let sql=new DatabaseSync(':memory:');sql.exec(readFileSync(new URL('../netlify/database/migrations/20261217190000_initial.sql',import.meta.url),'utf8'));
+let db={prepare(s){return {bind(...args){let st=sql.prepare(s);return {first:async()=>st.get(...args),all:async()=>({results:st.all(...args)}),run:async()=>st.run(...args)}}}}};
+let data=new Map(),sessions=new Map(),mails=[];
+let bucket={head:async k=>data.has(k)?{size:data.get(k).length}:null,put:async(k,b)=>{if(data.has(k))return null;data.set(k,new Uint8Array(await new Response(b).arrayBuffer()));return{}},get:async(k,opt)=>{let b=data.get(k);if(!b)return null;return {size:b.length,body:new Blob([b]).stream(),arrayBuffer:async()=>b.slice(0,opt?.range?.length||b.length).buffer}},delete:async k=>data.delete(k)};
+let env={DB:db,FILES:bucket,STRIPE_KEY:'sk_test_mock',STRIPE_WEBHOOK_SECRET:'whsec_mock',RESEND_KEY:'mock',ORDER_EMAIL:'atti.contactpro@gmail.com',MAIL_FROM:'commandes@tapetacarte.fr',TTC_MODE:'test',SHIPPING_CENTS:'0',PUBLIC_ORIGIN:'https://test.example'};
+globalThis.fetch=async (url,opt={})=>{if(url.includes('resend.com')){mails.push(JSON.parse(opt.body));return Response.json({id:'mail'})}if(opt.method==='POST'){let p=new URLSearchParams(opt.body),id='cs_test_'+sessions.size;let total=0;for(let i=0;p.has('line_items['+i+'][price_data][unit_amount]');i++){let k='line_items['+i+']';if(p.has('subscription_data[trial_period_days]')&&p.get(k+'[price_data][recurring][interval]')==='month')continue;total+=+p.get(k+'[price_data][unit_amount]')*+p.get(k+'[quantity]')}let s={id,url:'https://checkout.stripe.com/c/pay/'+id,amount_total:total,currency:'eur',client_reference_id:p.get('client_reference_id'),metadata:{ttc_ref:p.get('metadata[ttc_ref]')},livemode:false,status:'open',payment_status:'unpaid',fields:Object.fromEntries(p)};sessions.set(id,s);return Response.json(s)}return Response.json(sessions.get(url.split('/').pop()))};
+let waits=[];const ctx={waitUntil(p){waits.push(p)}};
+async function call(path,method='GET',body){let headers={Origin:env.PUBLIC_ORIGIN,'CF-Connecting-IP':'test-ip'};if(body instanceof Uint8Array){headers['Content-Length']=String(body.length)}else if(body){headers['Content-Type']='application/json';body=JSON.stringify(body)}return worker.fetch(new Request(env.PUBLIC_ORIGIN+path,{method,headers,body}),env,ctx)}
+const id=()=>crypto.randomUUID().replaceAll('-','');
+const day=new Date(Date.now()+86400000).toISOString().slice(0,10);
+let basic={offer:1,sub:'none',mode:'call',terms:true,customerName:'Client test',email:'client@example.com',address:'Rue test',postal:'30000',city:'Nîmes',country:'France',booking:{day,time:'10:00',method:'Google Meet'}};
+assert.equal((await (await call('/api/payment/config')).json()).enabled,true);
+assert(slots(day).includes('10:00'));
+let r=await call('/api/business-orders','POST',{requestId:id(),order:basic});assert.equal(r.status,200,await r.clone().text());
+let first=[...sessions.values()][0];assert.equal(first.amount_total,5000);
+let retry=await call('/api/business-orders','POST',{requestId:first.client_reference_id,order:basic});assert.equal(retry.status,200);assert.equal(sessions.size,1);
+r=await call('/api/business-orders','POST',{requestId:id(),order:basic});assert.equal(r.status,409);
+assert(!(await (await call('/api/appointments?day='+day)).json()).slots.includes('10:00'));
+let row=sql.prepare('SELECT * FROM orders WHERE id=?').get(first.client_reference_id);
+let status=await (await call('/api/business-orders/'+row.token)).json();assert.equal(status.status,'pending');assert.equal(mails.length,0);
+first.status='complete';first.payment_status='paid';
+status=await (await call('/api/business-orders/'+row.token)).json();await Promise.all(waits);assert.equal(status.status,'paid');assert.equal(mails.length,1);
+assert.equal((await call('/api/dossier/'+row.owner_token)).status,200);
+assert.equal((await call('/api/dossier/'+row.token)).status,404);
+assert.equal((await call('/api/stripe/webhook','POST',{fake:1})).status,400);
+for(let [offer,sub,time,total] of [[2,'year','11:00',9900],[3,'month','12:00',7097]]){r=await call('/api/business-orders','POST',{requestId:id(),order:{...basic,offer,sub,booking:{...basic.booking,time}}});assert.equal(r.status,200,await r.clone().text());assert.equal([...sessions.values()].at(-1).amount_total,total)}
+let googleId=id(),g={business:'Test',email:'client@example.com',address:'Rue test',message:'Votre avis nous intéresse',googleLink:'https://google.com',approved:true,quantity:2,logoEffectiveDpi:170,logoLowResolution:true,lowResolutionAccepted:true};
+const png=readFileSync(new URL('./google.png',import.meta.url));
+r=await call('/api/uploads/'+googleId+'/google.png','PUT',png);assert.equal(r.status,200,await r.clone().text());
+r=await call('/api/google-orders','POST',{requestId:googleId,order:{...g,lowResolutionAccepted:false}});assert.equal(r.status,400);
+r=await call('/api/google-orders','POST',{requestId:googleId,order:g});assert.equal(r.status,200,await r.clone().text());assert.equal([...sessions.values()].at(-1).amount_total,7000);
+let fileId=id(),card=readFileSync(new URL('./business.png',import.meta.url));for(let f of ['recto-original.png','recto-impression.png','verso-impression.png','verso-repere-qr-NE-PAS-IMPRIMER.png'])assert.equal((await call('/api/uploads/'+fileId+'/'+f,'PUT',card)).status,200);
+r=await call('/api/business-orders','POST',{requestId:fileId,order:{...basic,offer:0,mode:'self',approved:true,qualityConsent:{front:true},designLayout:{front:{x:50,y:50,scale:100},back:null,qr:{x:80,y:70}}}});assert.equal(r.status,200,await r.clone().text());assert.equal([...sessions.values()].at(-1).amount_total,5000);
+console.log('OK: 50 €, 110 €, 400 €, devis, abonnement annuel et mensuel, 2 cartes Google, fichiers PNG, qualité, créneau exclusif, idempotence, statut Stripe, notification, dossier privé et signature invalide.');

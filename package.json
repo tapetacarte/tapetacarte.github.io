@@ -1,0 +1,1 @@
+{"name":"tape-ta-carte","private":true,"type":"module","scripts":{"test":"node tests/integration.mjs"},"dependencies":{"@netlify/blobs":"latest","@netlify/database":"latest","@netlify/functions":"latest"},"engines":{"node":">=22"}}
